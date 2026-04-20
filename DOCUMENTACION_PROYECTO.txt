@@ -1,0 +1,410 @@
+================================================================================
+  dtermnu — documentación del proyecto (estado actual del código)
+================================================================================
+
+--------------------------------------------------------------------------------
+1. ¿QUÉ ES?
+--------------------------------------------------------------------------------
+
+dtermnu es un lanzador de comandos minimalista para entornos gráficos tipo
+Unix/Linux. No sustituye a una terminal readline con TAB clásico: la interacción
+principal es dmenu (-i), listas filtrables y varias rondas de selección para
+“falso autocompletado”.
+
+Los comandos se ejecutan en un directorio lógico CURRENT_DIR (independiente del
+cwd del proceso que lanzó el script). Tras comandos internos cd, CURRENT_DIR
+se actualiza con pwd -P; existe DTERMNU_OLDPWD para cd -.
+
+La interfaz (prompts, avisos, títulos dmenu) se internacionaliza vía lang/*.sh,
+detect_language / LANG y opcionalmente lang_override en config.conf. No se
+traducen nombres de comandos del shell ni la sintaxis que el usuario escribe.
+
+
+--------------------------------------------------------------------------------
+2. ¿QUÉ HACE? (resumen funcional)
+--------------------------------------------------------------------------------
+
+• Comprueba que dmenu esté en PATH (dmenu_require).
+
+• Tras paths/idioma/validación/loader: load_defaults, load_user_config,
+  apply_config; opcionalmente --help / --logs (salen antes del bucle).
+
+• Carga el resto de módulos, validate_config, perfiles commands.conf,
+  load_language, set -euo pipefail, dmenu_require, init_working_directory,
+  stats_load, run_welcome_flow y start_loop.
+
+• En cada iteración del bucle:
+  – get_user_input: bucle dmenu con sugerencias de solo compgen (comandos o
+    rutas), líneas internas __DTERMNU_C__ o __DTERMNU_F__ + TAB + payload,
+    sentinela DTERMNU_SENTINEL (por defecto __DTERMNU_EXEC__) cuando hay buffer,
+    grep -Fx para distinguir selección de lista frente a texto libre,
+    MAX_AUTOCOMPLETE_ITERATIONS para evitar bucles infinitos.
+  – Vacío / Esc → salida de la aplicación.
+  – process_input: normaliza entrada (parser), validate_command; si falla
+    (p. ej. sudo bloqueado), continue sin añadir al historial de sesión.
+  – history → visor en dmenu (sesión + fragmento de ~/.bash_history); el
+    historial no aparece en el autocompletado del lanzador.
+  – cd → handle_cd_command (comillas, ~, cd -, aviso si falla).
+  – classify_command → simple: run_in_context (bash --noprofile --norc bajo
+    CURRENT_DIR; opcional timeout si existe el comando timeout y
+    EXEC_TIMEOUT_SEC > 0; código 124 → aviso de tiempo agotado).
+    interactive, complex o shell (integración shell opt-in) →
+    run_terminal_fallback (terminal externa). complex incluye sustitución $( )
+    o comillas invertidas en la línea.
+  – Comando interno config (solo si feature_config_ui=1 y no dtermnu_stable=1):
+    UI dmenu que reescribe config.conf con mktemp + mv atómico y recarga.
+  – z / z … con integración shell auto|full → siempre terminal externa.
+  – handle_output: salida vacía puede cerrar la app salvo PERSIST_ON_EMPTY_OUTPUT.
+    Con feature_smart_output=1 y sin modo estable: modelo mental “utilidad vs shell
+    vs complejo”: los complejos/interactivos ya fueron a terminal en execute; aquí
+    solo se presenta stdout de comandos simple. commands.conf con type=prefer_dmenu
+    fuerza siempre dmenu truncado a max_lines (o MAX_LINES), sin abrir terminal
+    solo por muchas líneas. type=prefer_terminal muestra la salida ya capturada
+    vía dtermnu_view_long_output (less/terminal o modos dmenu/truncate según
+    long_output_mode); nunca se re-ejecuta el comando (no run_terminal_fallback
+    desde handle_output).     Con smart_output_tiers=1 (y smart activo): heurística
+    short|informative|noisy|long solo por texto (líneas, chars, grep); no es tipo
+    classify_command. La presentación pasa por dtermnu_render_output (modos
+    compact|normal|truncated|full): informative → compact + tope medL; short →
+    normal con shortL; noisy → truncated con pie i18n UI_OUTPUT_TRUNCATED;
+    long → full (dtermnu_view_long_output). Opcional smart_informative_filter=1
+    (solo tier informative): grep heurístico de líneas “útiles”; si no matchea
+    ninguna línea, fallback a salida preparada (nunca dmenu vacío). Con
+    smart_informative_filter=0 el tier informative es idéntico al compacto sin
+    filtro. dtermnu_stable=1 fuerza smart_output_tiers=0 y smart_informative_filter=0.
+    Con smart_output_tiers=0 se mantiene la rama previa (corto/medio/largo +
+    smart_boost_informative aparte), también delegada en render donde aplica.
+    smart_clean_output=1 amplía sed (Device, Updated device, Max brightness, …).
+    Fuera de alcance: heurística ACTION_RESULT por palabras naturales (“establecido”).
+    Sin smart output: umbral MAX_LINES → dtermnu_view_long_output o dmenu.
+    long_output_mode=terminal|dmenu|truncate ajusta el fallback de salida larga.
+  – stats.conf puede incluir autocomplete_hits y fallback_count además de
+    commands y errors.
+  – command_usage.conf (cmd=count) mantiene frecuencia por comando base para la
+    capa de “frecuentes” del autocompletado.
+  – Autocompletado: con feature_cache=1, caché en ~/.cache/dtermnu/autocomplete
+    con CACHE_TTL (segundos) por clave derivada de partial + directorio + modo.
+  – Arranque: flags --help, --logs, --dry-run antes de set -euo pipefail;
+    --dry-run hace que run_command solo muestre vista previa del tipo (notify/stderr).
+
+• dtermnu_history_add registra el comando enviado a process_input cuando este
+  termina con éxito (incluido tras history/cd); si validate falló, no se añade.
+
+• IDLE_TIMEOUT: si > 0 y pasa el intervalo sin actividad, sale con debug opcional.
+
+
+--------------------------------------------------------------------------------
+3. ORDEN DE ARRANQUE (dtermnu + sources)
+--------------------------------------------------------------------------------
+
+1) _DTERMNU_ROOT = directorio del script
+2) source config/paths.sh        → DTERMNU_ROOT, rutas de config/caché/log,
+   DTERMNU_COMMANDS_CONF, dtermnu_debug
+3) source config/lang_loader.sh  → detect_language, t, load_language (sin ejecutar)
+4) source utils/notify.sh
+5) source utils/validate.sh (validate_command) y config/validate.sh (validate_config)
+6) source config/commands_profile.sh → perfiles commands.conf
+7) source config/loader.sh
+8) load_defaults → load_user_config → apply_config
+9) Bucle opcional: --help / --logs (salida tras load_language + log.sh) o --dry-run
+10) source utils/log.sh, core/context, ui/dmenu, core/classifier, features/stats,
+    ui/output, features/history, features/autocomplete, features/config_ui,
+    features/first_run, core/parser, core/exec, core/loop
+11) validate_config → dtermnu_commands_profile_refresh → load_language →
+    set -euo pipefail → dmenu_require → init_working_directory → stats_load →
+    run_welcome_flow → start_loop.
+
+
+--------------------------------------------------------------------------------
+4. Autocompletado (features/autocomplete.sh + core/loop.sh)
+--------------------------------------------------------------------------------
+
+• Sin espacio en la línea parcial:
+  – Si la entrada está vacía, no se muestran sugerencias hasta escribir.
+  – Con entrada no vacía, se combinan capas por prioridad:
+    1) comandos del registry (si existe dtermnu_registry_list_commands),
+    2) comandos frecuentes de command_usage.conf,
+    3) compgen -c.
+  – Dedupe por payload y etiqueta __DTERMNU_C__ + TAB + nombre de comando.
+
+• Con espacio: último token → (cd CURRENT_DIR && compgen -f), mismo tope,
+  etiqueta __DTERMNU_F__ + TAB + ruta/nombre de archivo.
+
+• El historial de sesión y .bash_history no se mezclan en sugerencias; solo el
+  comando explícito history muestra historial en dmenu.
+
+• Dedupe por “payload” (texto tras la primera tab) y head AUTOCOMPLETE_MAX.
+  El sentinela se excluye de la lista si coincidiera.
+
+• Tras elegir una fila de la lista, autocomplete_payload_from_line y
+  autocomplete_apply_selection reconstruyen la línea (modo comando vs argumento).
+
+
+--------------------------------------------------------------------------------
+5. CLASIFICACIÓN DE COMANDOS (core/classifier.sh)
+--------------------------------------------------------------------------------
+
+• interactive: vim, nvim, vi, nano, emacs, emacsclient, htop, btop, top, less,
+  more, ssh (prefijo o patrón con argumentos).
+
+• complex: presencia de ; | & o redirecciones < >, o subcadena $( o ` en la
+  línea (sustitución de comando).
+
+• shell: solo si feature_shell_integration=1, dtermnu_stable≠1 y
+  shell_integration_mode es auto o full: el primer token es alias o función
+  detectada con bash -i -c type -t (coste extra por comando simple).
+
+• simple: resto → ejecución capturada con run_in_context.
+
+• is_complex_command es alias: distinto de simple (compatibilidad).
+
+
+--------------------------------------------------------------------------------
+6. INTERNACIONALIZACIÓN (config/lang_loader.sh, lang/en.sh, lang/es.sh)
+--------------------------------------------------------------------------------
+
+• detect_language lee LANG (es_* / es.* → es; en_* / en.* → en; otro → en).
+
+• LANG_OVERRIDE en config.conf fuerza es o en; código desconocido → en.
+
+• load_language hace source de DTERMNU_ROOT/lang/<código>.sh; si falta el
+  fichero, cae a lang/en.sh.
+
+• t NOMBRE_CLAVE imprime el valor o el nombre de clave si falta (fallback).
+
+• Familias de claves: UI_*, ERR_*, WARN_*, DBG_* (mensajes de depuración
+  visibles solo con DTERMNU_DEBUG=1 donde aplica).
+
+
+--------------------------------------------------------------------------------
+7. CONFIGURACIÓN (~/.config/dtermnu/config.conf)
+--------------------------------------------------------------------------------
+
+Formato: una línea por clave, clave=valor (comillas opcionales). Claves
+reconocidas por load_user_config:
+
+  terminal              → DTERMNU_TERMINAL (por defecto TERMINAL o xterm)
+  max_lines             → MAX_LINES (salida en dmenu / truncado)
+  dmenu_list_lines      → DMENU_LIST_LINES
+  autocomplete_max      → AUTOCOMPLETE_MAX
+  dtermnu_sentinel      → DTERMNU_SENTINEL
+  max_autocomplete_iterations → MAX_AUTOCOMPLETE_ITERATIONS
+  compgen_files_max     → COMPGEN_FILES_MAX
+  exec_timeout_sec      → EXEC_TIMEOUT_SEC (0 = sin timeout; requiere timeout(1))
+  history_file_read_lines   → HISTORY_FILE_READ_LINES (tail inicial de HISTFILE)
+  history_file_menu_lines   → HISTORY_FILE_MENU_LINES (segundo tail + tope merge)
+  lang_override         → LANG_OVERRIDE (es | en)
+  idle_timeout          → IDLE_TIMEOUT (segundos; 0 desactivado)
+  persist_on_empty_output → no salir si la salida del comando está vacía
+  stats_enabled         → 1 o 0
+  long_output_mode      → terminal | dmenu | truncate (salida larga)
+  cache_ttl             → segundos de validez de caché de autocomplete
+  dtermnu_stable        → 1 congela comportamiento “clásico” (ignora features nuevas)
+  feature_cache         → 1 activa caché de autocomplete (si estable≠1)
+  feature_config_ui     → 1 activa comando interno config
+  feature_shell_integration → 1 permite tipo shell y rama z
+  feature_smart_output  → 1 activa tiers de salida + commands.conf
+  shell_integration_mode → off | auto | full
+  log_commands          → 1 escribe líneas en DTERMNU_LOG_FILE (también DTERMNU_DEBUG)
+  smart_short_max_lines, smart_short_max_chars, smart_medium_max_lines
+                          → umbrales Smart Output (con feature_smart_output;
+                            por defecto short lines=5, chars=300)
+  smart_clean_output    → 1 aplica limpieza ligera de líneas ruidosas (sed)
+  smart_boost_informative → 1 heurística opt-in (solo si smart_output_tiers=0)
+                            para compactar salidas con patrón métrico / CPU|RAM|…
+  smart_output_tiers    → 1 activa clasificación short|informative|noisy|long
+                            en la rama default de handle_output (perfiles
+                            commands.conf siguen primero; estable lo desactiva)
+  smart_informative_filter → 1 (opt-in) filtra líneas informativas en tier
+                            informative; riesgo: heurística sesgada a inglés/métricas;
+                            sin coincidencias se usa salida preparada completa
+                            (fallback). dtermnu_stable=1 lo fuerza a 0.
+
+validate_config() (tras load_user_config) corrige tipos y rangos inválidos.
+
+Fichero opcional ~/.config/dtermnu/commands.conf (DTERMNU_COMMANDS_CONF):
+líneas nombre:type=prefer_dmenu|prefer_terminal|default,max_lines=N
+referidas al primer token del comando. prefer_dmenu = siempre lista dmenu truncada;
+prefer_terminal = vista “larga” del stdout ya obtenido, sin segunda ejecución.
+
+Valores por defecto relevantes (load_defaults): AUTOCOMPLETE_MAX=30,
+DTERMNU_SENTINEL=__DTERMNU_EXEC__, MAX_AUTOCOMPLETE_ITERATIONS=10,
+COMPGEN_FILES_MAX=120, EXEC_TIMEOUT_SEC=0, HISTORY_FILE_READ_LINES=400,
+HISTORY_FILE_MENU_LINES=45, STATS_ENABLED=1, IDLE_TIMEOUT=0, CACHE_TTL=5,
+features y dtermnu_stable en 0, SHELL_INTEGRATION_MODE=off, LONG_OUTPUT_MODE=terminal.
+
+Rutas fijas (paths.sh): DTERMNU_CONFIG_DIR (~/.config/dtermnu o env),
+DTERMNU_CONFIG_FILE, DTERMNU_COMMANDS_CONF, DTERMNU_STATS_FILE,
+DTERMNU_COMMAND_USAGE_FILE,
+DTERMNU_INITIALIZED_FILE, DTERMNU_CACHE_DIR (~/.cache/dtermnu),
+DTERMNU_LOG_DIR, DTERMNU_LOG_FILE, DTERMNU_AUTOCOMPLETE_CACHE_DIR.
+
+
+--------------------------------------------------------------------------------
+8. SCRIPTS BÁSICOS
+--------------------------------------------------------------------------------
+
+dtermnu (raíz del repo, ejecutable)
+  – Invocación: /ruta/al/repo/dtermnu [--help] [--logs] [--dry-run]
+  – Requiere bash y dmenu; recomendado coreutils timeout si se usa
+    exec_timeout_sec > 0; terminal para TUI (DTERMNU_TERMINAL / TERMINAL).
+  – Variables útiles: LANG, LANG_OVERRIDE (también vía config), DTERMNU_CONFIG_DIR,
+    DTERMNU_DEBUG, TERMINAL, HISTFILE (lectura al usar el comando history),
+    DTERMNU_DRY_RUN (también vía --dry-run).
+
+scripts/dtermnu-reset-userdata.sh
+  – Borra datos de usuario bajo DTERMNU_CONFIG_DIR (no el código del repo).
+  – Uso: ./scripts/dtermnu-reset-userdata.sh [-y] [-n] [-h]
+    -y  sin confirmación; -n  dry-run; -h  ayuda.
+  – Objetivos conocidos si existen: .initialized, config.conf, stats.conf.
+
+
+--------------------------------------------------------------------------------
+9. ARCHIVOS DEL REPO Y FUNCIONES PRINCIPALES
+--------------------------------------------------------------------------------
+
+dtermnu
+  – Punto de entrada; orquesta sources y fase de arranque.
+
+config/paths.sh
+  – DTERMNU_ROOT, DTERMNU_CONFIG_*, DTERMNU_DEBUG, dtermnu_debug().
+
+config/lang_loader.sh
+  – detect_language(), t(), load_language().
+
+lang/en.sh, lang/es.sh
+  – Cadenas UI_*, ERR_*, WARN_*, DBG_*.
+
+config/loader.sh
+  – load_defaults(), load_user_config(), apply_config(), dtermnu_reload_config(),
+    helpers dtermnu_stable_active, dtermnu_feature_*_active, dtermnu_smart_output_active.
+
+config/validate.sh
+  – validate_config(): saneo de tipos y rangos tras load_user_config (booleanos,
+    modos shell/long output, LANG_OVERRIDE, umbrales numéricos).
+
+config/commands_profile.sh
+  – dtermnu_commands_profile_refresh(), get_command_profile_type(), etc.
+
+utils/log.sh
+  – dtermnu_log_info(), dtermnu_show_help(), dtermnu_show_logs().
+
+utils/notify.sh
+  – notify_warning(), notify_blocked() (títulos/mensajes con t()).
+
+utils/validate.sh
+  – validate_command(): bloqueo sudo; aviso rm/mv/cp.
+
+core/context.sh
+  – init_working_directory(), handle_cd_command(), run_in_context().
+
+core/classifier.sh
+  – classify_command(), is_complex_command().
+
+core/parser.sh
+  – normalize_command_input().
+
+core/exec.sh
+  – process_input(), preview_command(), run_command(), execute_command()
+    y registro de frecuencia por comando base en ejecuciones exitosas.
+
+core/loop.sh
+  – dtermnu_tick_idle(), get_user_input(), handle_exit_conditions(), start_loop().
+
+ui/dmenu.sh
+  – dmenu_require(), dmenu_run_or_fail(), dmenu_prompt(), dmenu_show_lines().
+
+ui/output.sh
+  – strip_ansi_stream(), clean_output_stream(), dtermnu_prepare_output_text(),
+    dtermnu_format_informative_lines() (filtro opt-in + fallback),
+    dtermnu_output_matches_informative_pattern(), dtermnu_output_is_informative(),
+    dtermnu_detect_output_tier(), dtermnu_result_prompt (UI_RESULT),
+    dtermnu_render_output() (compact|normal|truncated|full; pie truncado en noisy),
+    dtermnu_show_dmenu_truncated() (delega en render compact), count_lines(),
+    count_output_chars(), run_terminal_fallback(), dtermnu_view_long_output(),
+    handle_output().
+
+• Caché de “tipo” de salida por comando (p. ej. en ~/.cache): no implementada;
+  si se añade en el futuro, conviene TTL corto e invalidación al cambiar
+  commands.conf o versión interna; riesgo de staleness si el mismo binario
+  produce salidas distintas.
+
+features/history.sh
+  – dtermnu_history_add(), load_session_history(), load_bash_history_file(),
+    format_history_menu(), handle_history_command().
+
+features/autocomplete.sh
+  – autocomplete_payload_from_line(), generate_suggestions(),
+    autocomplete_registry_command_candidates(),
+    autocomplete_usage_command_candidates(), autocomplete_apply_selection().
+
+features/stats.sh
+  – stats_load(), stats_record_run(), stats_record_autocomplete_hit(),
+    stats_record_fallback(), dtermnu_record_command_usage(), stats_save().
+
+features/config_ui.sh
+  – show_config_menu() (edición de claves conocidas en config.conf).
+
+features/first_run.sh
+  – check_first_run(), run_welcome_flow().
+
+scripts/dtermnu-reset-userdata.sh
+  – Reinicio de datos de usuario en ~/.config/dtermnu.
+
+.gitignore
+  – Patrones habituales (.env, temporales de editor, logs, etc.).
+
+
+--------------------------------------------------------------------------------
+10. HERRAMIENTAS EXTERNAS
+--------------------------------------------------------------------------------
+
+dmenu, bash, sed, awk, grep, head, tail, date, mktemp, cat, less; opcional:
+notify-send, timeout (GNU coreutils), terminal configurable.
+
+
+--------------------------------------------------------------------------------
+11. SEGURIDAD Y UX
+--------------------------------------------------------------------------------
+
+• sudo explícito en la línea → bloqueo (notify_blocked).
+
+• rm / mv / cp como token de comando → notify_warning (no bloquea).
+
+• Ejecución “simple” sin cargar .bashrc/.bash_profile del usuario en la ruta
+  capturada (comportamiento predecible; alias del usuario no aplican ahí).
+
+
+--------------------------------------------------------------------------------
+12. LÓGICA CLAVE (REFERENCIA RÁPIDA)
+--------------------------------------------------------------------------------
+
+• Arranque: paths → idioma/notify/validate/commands_profile/loader → defaults y
+  config de usuario → flags CLI → resto de módulos (stats antes que output) →
+  validate_config → perfiles de comandos → load_language → pipefail → bucle.
+
+• Entrada: get_user_input → sugerencias compgen (y caché si aplica) → sentinela
+  __DTERMNU_EXEC__ → selección de lista incrementa autocomplete_hits en memoria
+  (se persiste al guardar stats con un comando ejecutado).
+
+• process_input: normalizar → validate → history → cd → config (feature) →
+  z con integración → run_command. Dry-run: solo preview_command y return.
+
+• Salida: handle_output decide dmenu vs terminal vía dtermnu_render_output; Smart
+  Output y commands.conf solo si feature_smart_output y no estable.
+  prefer_dmenu nunca usa terminal por volumen; prefer_terminal solo re-muestra
+  captura (modo full → dtermnu_view_long_output). smart_output_tiers: perfiles
+  primero; luego case por tier en perfil default. Prompt de resultado compacto:
+  t UI_RESULT. fallback_count sube en terminal externa (execute) y en vista de
+  salida larga. handle_output no llama a run_terminal_fallback.
+
+• Estable: dtermnu_stable=1 fuerza el camino histórico (sin features nuevas).
+
+• Pruebas manuales sugeridas antes de cambios grandes: ls; cd / y cd -;
+  comando inválido; rm con aviso; comando corto en PATH vs salida larga (cat);
+  --dry-run y --help.
+
+
+================================================================================
+  Fin del documento
+================================================================================

@@ -1,0 +1,95 @@
+#!/usr/bin/env bash
+# dtermnu — lanzador principal (ver plan del repositorio).
+
+_DTERMNU_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+# shellcheck source=config/paths.sh
+source "${_DTERMNU_ROOT}/config/paths.sh"
+set -e
+
+# shellcheck source=config/lang_loader.sh
+source "${_DTERMNU_ROOT}/config/lang_loader.sh"
+# shellcheck source=utils/notify.sh
+source "${_DTERMNU_ROOT}/utils/notify.sh"
+# shellcheck source=utils/validate.sh
+source "${_DTERMNU_ROOT}/utils/validate.sh"
+# shellcheck source=config/validate.sh
+source "${_DTERMNU_ROOT}/config/validate.sh"
+# shellcheck source=config/commands_profile.sh
+source "${_DTERMNU_ROOT}/config/commands_profile.sh"
+# shellcheck source=config/loader.sh
+source "${_DTERMNU_ROOT}/config/loader.sh"
+
+load_defaults
+load_user_config
+apply_config
+
+while [[ $# -gt 0 ]]; do
+	case "$1" in
+		--help | -h)
+			validate_config
+			dtermnu_commands_profile_refresh
+			load_language
+			# shellcheck source=utils/log.sh
+			source "${_DTERMNU_ROOT}/utils/log.sh"
+			dtermnu_show_help
+			exit 0
+			;;
+		--logs)
+			validate_config
+			dtermnu_commands_profile_refresh
+			load_language
+			# shellcheck source=utils/log.sh
+			source "${_DTERMNU_ROOT}/utils/log.sh"
+			dtermnu_show_logs || exit 1
+			exit 0
+			;;
+		--dry-run)
+			export DTERMNU_DRY_RUN=1
+			shift
+			;;
+		*)
+			shift
+			;;
+	esac
+done
+
+# shellcheck source=utils/log.sh
+source "${_DTERMNU_ROOT}/utils/log.sh"
+# shellcheck source=core/context.sh
+source "${_DTERMNU_ROOT}/core/context.sh"
+# shellcheck source=ui/dmenu.sh
+source "${_DTERMNU_ROOT}/ui/dmenu.sh"
+# shellcheck source=core/classifier.sh
+source "${_DTERMNU_ROOT}/core/classifier.sh"
+# shellcheck source=features/stats.sh
+source "${_DTERMNU_ROOT}/features/stats.sh"
+# shellcheck source=ui/output.sh
+source "${_DTERMNU_ROOT}/ui/output.sh"
+# shellcheck source=features/history.sh
+source "${_DTERMNU_ROOT}/features/history.sh"
+# shellcheck source=features/autocomplete.sh
+source "${_DTERMNU_ROOT}/features/autocomplete.sh"
+# shellcheck source=features/config_ui.sh
+source "${_DTERMNU_ROOT}/features/config_ui.sh"
+# shellcheck source=features/first_run.sh
+source "${_DTERMNU_ROOT}/features/first_run.sh"
+# shellcheck source=core/parser.sh
+source "${_DTERMNU_ROOT}/core/parser.sh"
+# shellcheck source=core/exec.sh
+source "${_DTERMNU_ROOT}/core/exec.sh"
+# shellcheck source=core/loop.sh
+source "${_DTERMNU_ROOT}/core/loop.sh"
+
+validate_config
+dtermnu_commands_profile_refresh
+load_language
+
+set -euo pipefail
+
+dmenu_require
+init_working_directory
+stats_load
+run_welcome_flow
+
+start_loop

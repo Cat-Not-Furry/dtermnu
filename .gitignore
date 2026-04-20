@@ -1,0 +1,17 @@
+# Respaldos y temporales de editores
+*~
+*.sw[a-p]
+*.tmp
+*.bak
+
+# Entorno / secretos (nunca versionar)
+.env
+.env.*
+!.env.example
+
+# macOS / Windows
+.DS_Store
+Thumbs.db
+
+# Logs locales
+*.log
